@@ -21,5 +21,5 @@ for name in $names; do
   path="$worktrees_dir/$name"
   printf '%-28s %-40s %s\n' "$name" \
     "$(git -C "$path" branch --show-current)@$(git -C "$path" rev-parse --short --verify --quiet HEAD || echo "(no commits)")" \
-    "$(git -C "$path" status --porcelain | wc -l)"
+    "$(git -C "$path" status --porcelain | wc -l | tr -d ' ')"
 done

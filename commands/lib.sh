@@ -12,11 +12,17 @@ cmd_name="${cmd_name/\// }"
 
 die() { echo "$cmd_name: $*" >&2; exit 1; }
 
+# Linux or Darwin: the commands run on both, and on the bash 3.2 that macOS ships — no associative
+# arrays, no ${var^^}, an empty array is unbound under set -u; macOS has no flock, setsid, ss or
+# /proc, and its sed, stat, paste and wc differ from GNU ones
+os="$(uname -s)"
+
 # an unexpected failure still names what broke. errtrace carries the trap into functions, where a
 # failure would otherwise exit silently. Subshells stay quiet: a command substitution's failure is
 # often handled by its caller, and an unhandled one still fails its statement at the top level.
+# The failed command is taken first: bash 3.2 moves BASH_COMMAND on to the trap's own commands.
 set -o errtrace
-trap 'rc=$?; (( BASH_SUBSHELL )) || echo "$cmd_name: failed (exit $rc): $BASH_COMMAND" >&2' ERR
+trap 'rc=$? failed_command=$BASH_COMMAND; (( BASH_SUBSHELL )) || echo "$cmd_name: failed (exit $rc): $failed_command" >&2' ERR
 
 # What to do about a failed connection to origin, read from git's own output.
 origin_hint() {
@@ -37,10 +43,32 @@ repo_select() {
   [[ -d $repo ]] || die "no repository $repo — set it up: ./project.sh repos init"
 }
 
+# Takes an exclusive lock on the file open at descriptor $1 and holds it until the descriptor closes
+# or the command exits. macOS has no flock(1): perl takes the same lock, which stays with the
+# descriptor after perl is gone.
+fd_lock() {
+  if command -v flock >/dev/null; then
+    flock "$1"
+  else
+    PERL_BADLANG=0 perl -MFcntl=:flock -e 'open(my $fh, ">&=", $ARGV[0]) or exit 1; flock($fh, LOCK_EX) or exit 1' "$1"
+  fi
+}
+
+# The command that runs the rest of its line as the leader of a new session, which makes its pid its
+# process group too: exec "${new_session[@]}" <command>. macOS has no setsid(1): perl makes the same
+# call, forking first when it leads a group itself.
+if command -v setsid >/dev/null; then
+  new_session=(setsid)
+else
+  # PERL_BADLANG silences perl about a locale it does not know, and does not reach the command
+  new_session=(env PERL_BADLANG=0 perl -MPOSIX -e 'fork && exit if getpgrp() == $$; setsid(); delete $ENV{PERL_BADLANG};
+    exec { $ARGV[0] } @ARGV or exit 127')
+fi
+
 # Holds a lock on $repo until repo_unlock or the command exits: parallel agents must not change it at once.
 repo_lock() {
   exec 9>"$repo/project.sh.lock"
-  flock 9
+  fd_lock 9
 }
 repo_unlock() { exec 9>&-; }
 
@@ -66,7 +94,7 @@ worktree_select() {
       "$worktrees_dir"/*/) name="${here#"$worktrees_dir"/}"; name="${name%%/*}" ;;
     esac
   fi
-  known="$(worktree_names | paste -sd ' ')"
+  known="$(worktree_names | paste -sd ' ' -)"
   [[ -n $name ]] || die "no worktree selected — run inside worktrees/<name>/ or pass -w <name>; worktrees: ${known:-none}"
   [[ -f $worktrees_dir/$name/.git ]] || die "no worktree '$name' — worktrees: ${known:-none}"
   worktree="$worktrees_dir/$name"
@@ -83,18 +111,24 @@ worktree_processes() {
   path="$(cd "$1" && pwd -P)" || return 1
   (
     cd "$root" || exit 1
-    local -A own=()
-    local pid="$$" dir cwd
+    local own=" " pid="$$" comm cwd
     while [[ $pid =~ ^[0-9]+$ ]] && ((pid > 1)); do
-      own[$pid]=1
-      pid="$(awk '$1 == "PPid:" {print $2}' "/proc/$pid/status" 2>/dev/null || true)"
+      own+="$pid "
+      pid="$(pid_parent "$pid")"
     done
-    for dir in /proc/[0-9]*; do
-      pid="${dir#/proc/}"
-      [[ -z ${own[$pid]:-} ]] || continue
-      cwd="$(readlink "$dir/cwd" 2>/dev/null)" || continue
+    if [[ $os == Darwin ]]; then
+      # lsof -F: a "p<pid>" line, then "c<comm>", then the file lines, "n<path>" among them
+      { /usr/sbin/lsof -nP -d cwd -Fpcn 2>/dev/null || true; } | awk '
+        /^p/ { pid = substr($0, 2) } /^c/ { comm = substr($0, 2) } /^n/ { print pid "\t" comm "\t" substr($0, 2) }'
+    else
+      for dir in /proc/[0-9]*; do
+        cwd="$(readlink "$dir/cwd" 2>/dev/null)" || continue
+        printf '%s\t%s\t%s\n' "${dir#/proc/}" "$(cat "$dir/comm" 2>/dev/null || echo '?')" "$cwd"
+      done
+    fi | while IFS=$'\t' read -r pid comm cwd; do
+      [[ $own != *" $pid "* ]] || continue
       [[ $cwd == "$path" || $cwd == "$path"/* ]] || continue
-      echo "$pid $(cat "$dir/comm" 2>/dev/null || echo '?')"
+      echo "$pid $comm"
     done
   )
 }
@@ -124,8 +158,31 @@ env_set() {
     { print }
     END { if (!found) print ENVIRON["KEY"] "=" ENVIRON["VALUE"] }
   ' "$file" >"$tmp"
-  chmod --reference="$file" "$tmp"
+  chmod "$(file_mode "$file")" "$tmp"
   mv "$tmp" "$file"
+}
+
+# The permission bits of a file, octal: 600.
+file_mode() {
+  if [[ $os == Darwin ]]; then
+    /usr/bin/stat -f %Lp "$1"
+  else
+    stat -c %a "$1"
+  fi
+}
+
+# The TCP ports somebody on this machine listens on, one per line. On macOS lsof sees only this
+# user's listeners and netstat of some releases prints none, so both are asked.
+listening_ports() {
+  if [[ $os == Darwin ]]; then
+    {
+      /usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n.*:\([0-9][0-9]*\)$/\1/p'
+      /usr/sbin/netstat -an -p tcp 2>/dev/null | awk '$6 == "LISTEN" { n = split($4, a, "."); if (a[n] ~ /^[0-9]+$/) print a[n] }'
+    } | sort -u
+  elif command -v ss >/dev/null; then
+    ss -Hltn | awk '{ n = split($4, a, ":"); if (a[n] ~ /^[0-9]+$/) print a[n] }'
+  fi
+  return 0
 }
 
 # Gives the selected worktree a port for each key of its env file ($1, a path inside the worktree)
@@ -134,7 +191,8 @@ env_set() {
 # holds and nobody listens on is written in. Prints a line per key.
 ports_assign() {
   local file="$1" first last key own port p name
-  local -A holder=() busy=() given=()
+  # indexed by port: bash 3.2 has no associative arrays
+  local -a holder=() busy=() given=()
   shift
   [[ ${PROJECT_PORTS:-} =~ ^([0-9]+)-([0-9]+)$ ]] \
     || die "PROJECT_PORTS is not a range <from>-<to> — set the environment's ports in .env"
@@ -142,7 +200,7 @@ ports_assign() {
   ((first <= last && last <= 65535)) || die "PROJECT_PORTS $PROJECT_PORTS is not a range of ports"
   # one writer at a time: two setups side by side would read the same ports as free
   exec 7>"$worktrees_dir/.ports.lock"
-  flock 7
+  fd_lock 7
   for name in $(worktree_names); do
     [[ $name != "$worktree_name" ]] || continue
     for key in "$@"; do
@@ -150,9 +208,7 @@ ports_assign() {
       [[ ! $p =~ ^[0-9]+$ ]] || holder[$((10#$p))]="$name"
     done
   done
-  if command -v ss >/dev/null; then
-    while read -r p; do busy[${p##*:}]=1; done < <(ss -Hltn | awk '{print $4}')
-  fi
+  while read -r p; do busy[$p]=1; done < <(listening_ports)
   for key in "$@"; do
     own="$(env_value "$worktree/$file" "$key")"
     port=""
@@ -173,7 +229,7 @@ ports_assign() {
         fi
       done
       if [[ -z $port ]]; then
-        name="$(printf '%s\n' "${holder[@]}" | sort -u | paste -sd ' ')"
+        name="$(printf '%s\n' ${holder[@]+"${holder[@]}"} | sort -u | paste -sd ' ' -)"
         die "no free port for $key in PROJECT_PORTS $PROJECT_PORTS — worktrees holding ports: ${name:-none}, the rest are listened on; remove a worktree or widen the range"
       fi
       env_set "$worktree/$file" "$key" "$port"
@@ -200,26 +256,65 @@ stand_select() {
 stand_lock() {
   mkdir -p "$stand_dir"
   exec 6>"$stand_dir/.lock"
-  flock 6
+  fd_lock 6
 }
 
 # Whether the process $1 lives and is not a zombie.
 pid_alive() {
   local state
-  state="$(sed -n 's/^.*) \(.\) .*$/\1/p' "/proc/$1/stat" 2>/dev/null || true)"
-  [[ -n $state && $state != Z ]]
+  if [[ $os == Darwin ]]; then
+    state="$(ps -o stat= -p "$1" 2>/dev/null || true)"
+  else
+    state="$(sed -n 's/^.*) \(.\) .*$/\1/p' "/proc/$1/stat" 2>/dev/null || true)"
+  fi
+  state="${state// /}"
+  [[ -n $state && $state != Z* ]]
 }
 
-# The process-group id of the live process $1, read past its comm field in /proc/<pid>/stat (comm
-# itself may hold spaces or parentheses, so the match anchors on the last ") ").
+# The parent pid of the process $1; empty when it is gone.
+pid_parent() {
+  local ppid
+  if [[ $os == Darwin ]]; then
+    ppid="$(ps -o ppid= -p "$1" 2>/dev/null || true)"
+  else
+    ppid="$(awk '$1 == "PPid:" {print $2}' "/proc/$1/status" 2>/dev/null || true)"
+  fi
+  echo "${ppid// /}"
+}
+
+# The working directory of the process $1, resolved; empty when it is gone or not this user's.
+pid_cwd() {
+  if [[ $os == Darwin ]]; then
+    { /usr/sbin/lsof -a -p "$1" -d cwd -Fn 2>/dev/null || true; } | sed -n '/^n/{s/^n//p;q;}'
+  else
+    readlink "/proc/$1/cwd" 2>/dev/null || true
+  fi
+}
+
+# The command line of the process $1, its arguments joined by spaces.
+pid_command() {
+  if [[ $os == Darwin ]]; then
+    ps -o command= -p "$1" 2>/dev/null || true
+  else
+    tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null || true
+  fi
+}
+
+# The process-group id of the live process $1. On Linux it is read past the comm field of
+# /proc/<pid>/stat — comm itself may hold spaces or parentheses, so the match anchors on the last ") ".
 pgid_of() {
-  local rest
-  rest="$(sed -n 's/^[0-9]* (.*) //p' "/proc/$1/stat" 2>/dev/null)" || return 1
-  [[ -n $rest ]] || return 1
-  awk '{print $3}' <<<"$rest"
+  local pgid
+  if [[ $os == Darwin ]]; then
+    pgid="$(ps -o pgid= -p "$1" 2>/dev/null || true)"
+    pgid="${pgid// /}"
+  else
+    pgid="$(sed -n 's/^[0-9]* (.*) //p' "/proc/$1/stat" 2>/dev/null | awk '{print $3}' || true)"
+  fi
+  [[ $pgid =~ ^[0-9]+$ ]] || return 1
+  echo "$pgid"
 }
 
-# Whether the live process $1 leads its own process group (pid == pgid) — the shape setsid
+# Whether the live process $1 leads its own process group (pid == pgid) — the shape new_session
 # (stand_start) and an interactive shell's job control give a backend or a foreground job, and the
 # one case stop_group is safe on: killing the group reaches children that left the cwd too.
 # Anything else shares a group with something outside what is being stopped — a non-interactive
@@ -238,21 +333,23 @@ stand_pid() {
   [[ -f $file ]] || return 0
   pid="$(<"$file")"
   [[ $pid =~ ^[0-9]+$ ]] && pid_alive "$pid" || return 0
-  cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+  cwd="$(pid_cwd "$pid")"
   [[ $cwd == "$(cd "$worktree" && pwd -P)" ]] || return 0
-  tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -qF -- "$2" || return 0
+  [[ $(pid_command "$pid") == *"$2"* ]] || return 0
   echo "$pid"
 }
 
 # Starts the part $1 — the command $3… run in the worktree — in the background: a process group of
-# its own (setsid), so that stopping it reaches every child and it outlives the command; output
+# its own (new_session), so that stopping it reaches every child and it outlives the command; output
 # appends to $stand_dir/$1.log, the pid goes to $stand_dir/$1.pid. The part does not inherit the
-# stand's lock (6>&-), or the lock would stay held for as long as the stand runs. Returns once
-# stand_pid knows the part by its marker $2, or once it is gone — stand_wait then shows its log.
+# stand's lock (fd 6 is closed first), or the lock would stay held for as long as the stand runs.
+# Returns once stand_pid knows the part by its marker $2, or once it is gone — stand_wait then shows
+# its log.
 stand_start() {
   local part="$1" marker="$2" pid i
   shift 2
-  (cd "$worktree" && exec setsid nohup "$@" </dev/null >>"$stand_dir/$part.log" 2>&1 6>&-) &
+  # the lock is closed apart: bash 3.2 keeps a copy of a descriptor closed on the exec line itself
+  (exec 6>&-; cd "$worktree" && exec "${new_session[@]}" nohup "$@" </dev/null >>"$stand_dir/$part.log" 2>&1) &
   pid=$!
   echo "$pid" >"$stand_dir/$part.pid"
   stand_started+=("$part")
@@ -284,13 +381,19 @@ $(tail -n 15 "$stand_dir/$part.log" 2>/dev/null)"
 # half-started.
 stand_abort() {
   local part pid
-  for part in "${stand_started[@]}"; do
+  for part in ${stand_started[@]+"${stand_started[@]}"}; do
     pid="$(<"$stand_dir/$part.pid")"
     stop_group "$pid" 10
     rm -f "$stand_dir/$part.pid"
   done
   stand_started=()
   die "$1"
+}
+
+# Whether this run started the part $1: prints "started" or "already running". Safe on an empty
+# $stand_started, which bash 3.2 reads as unbound.
+stand_state() {
+  if [[ " ${stand_started[*]:-} " == *" $1 "* ]]; then echo started; else echo "already running"; fi
 }
 
 # Stops the part $1, known by its marker $2, when it runs: TERM to its whole group, KILL once $3
@@ -339,4 +442,4 @@ stop_pid() {
 }
 
 # Whether a process on this machine listens on the TCP port $1.
-port_taken() { [[ -n $(ss -Hltn "sport = :$1") ]]; }
+port_taken() { [[ $'\n'"$(listening_ports)"$'\n' == *$'\n'"$1"$'\n'* ]]; }

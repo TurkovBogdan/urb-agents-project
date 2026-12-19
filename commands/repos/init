@@ -31,7 +31,7 @@ name="${url##*/}"
 mkdir -p "$repos_dir" "$worktrees_dir"
 # the clone changes repos/ itself: a parallel init waits for it instead of cloning into the same folder
 exec 8>"$repos_dir/.project.sh.lock"
-flock 8
+fd_lock 8
 if [[ ! -d $repos_dir/${name%.git}.git ]]; then
   out="$(git clone --bare --quiet "$url" "$repos_dir/${name%.git}.git" 2>&1)" \
     || die "clone of $url failed — $(origin_hint "$out")
@@ -45,7 +45,8 @@ git --git-dir="$repo" config remote.origin.fetch '+refs/heads/*:refs/remotes/ori
 repo_unlock
 "$root/commands/repos/fetch" >/dev/null || exit 1
 
-default="$(sed -n 's/^ref: refs\/heads\/\(.*\)\tHEAD$/\1/p' <<<"$remote")"
+# the tab is typed by bash: the sed of older macOS reads \t as the letter
+default="$(sed -n $'s/^ref: refs\\/heads\\/\\(.*\\)\tHEAD$/\\1/p' <<<"$remote")"
 if [[ -z $(git --git-dir="$repo" for-each-ref refs/remotes/origin) ]]; then
   default=main
   path="$worktrees_dir/$(worktree_dir_name "$default")"

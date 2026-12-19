@@ -37,6 +37,7 @@
 | `stand_start <часть> <маркер> <команда…>` | запускает часть в копии в фоне; возвращается, когда часть узнаётся по маркеру |
 | `stand_wait <часть> <маркер> <секунды> <проверка…>` | ждёт, пока проверка части пройдёт; упавшая или не готовая в срок часть снимает поднятое этим запуском |
 | `stand_abort <сообщение>` | останавливает поднятое этим запуском и отказывает |
+| `stand_state <часть>` | `started`, если часть поднял этот запуск, иначе `already running` |
 | `stand_stop <часть> <маркер> <секунды>` | останавливает часть с бюджетом и печатает строку о ней |
 | `port_taken <порт>` | слушает ли порт какой-нибудь процесс |
 
@@ -69,9 +70,8 @@ web_ready() { curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$web_port/";
 stand_wait backend src/app.py 120 backend_ready
 stand_wait web 'web dev' 60 web_ready
 
-state() { [[ " ${stand_started[*]} " == *" $1 "* ]] && echo started || echo "already running"; }
-echo "backend: $(state backend), http://127.0.0.1:$backend_port (pid $(<"$stand_dir/backend.pid"))"
-echo "web: $(state web), http://127.0.0.1:$web_port (pid $(<"$stand_dir/web.pid"))"
+echo "backend: $(stand_state backend), http://127.0.0.1:$backend_port (pid $(<"$stand_dir/backend.pid"))"
+echo "web: $(stand_state web), http://127.0.0.1:$web_port (pid $(<"$stand_dir/web.pid"))"
 echo "logs: $stand_dir"
 ```
 

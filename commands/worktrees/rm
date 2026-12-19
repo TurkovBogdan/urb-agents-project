@@ -14,7 +14,7 @@ if [[ ${1:-} == -h || ${1:-} == --help ]]; then
 fi
 
 name="${1:-}"
-known="$(worktree_names | paste -sd ' ')"
+known="$(worktree_names | paste -sd ' ' -)"
 [[ -n $name ]] || die "no worktree given — usage: ./project.sh worktrees rm <worktree>; worktrees: ${known:-none}"
 path="$worktrees_dir/$name"
 [[ $name != */* && -f $path/.git ]] || die "no worktree '$name' — worktrees: ${known:-none}"

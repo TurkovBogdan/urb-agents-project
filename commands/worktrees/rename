@@ -17,7 +17,7 @@ usage() {
 [[ ${1:-} == -h || ${1:-} == --help ]] && { usage; exit 0; }
 [[ $# -eq 2 ]] || die "a worktree and a new branch name — usage: ./project.sh worktrees rename <worktree> <new-branch>"
 name="$1" new="$2"
-known="$(worktree_names | paste -sd ' ')"
+known="$(worktree_names | paste -sd ' ' -)"
 path="$worktrees_dir/$name"
 [[ $name != */* && -f $path/.git ]] || die "no worktree '$name' — worktrees: ${known:-none}"
 old="$(git -C "$path" branch --show-current)"

@@ -11,6 +11,35 @@ trap 'rm -rf "$work"' EXIT
 origin="owner/repo.git"
 nl=$'\n'
 passed=0 failed=0 rc=0 out="" err=""
+os="$(uname -s)"
+
+# What Linux and macOS spell differently, for the tests themselves — the commands have their own in lib.sh.
+# sedi <script> <file>: sed in place; GNU and BSD sed disagree on -i.
+sedi() { sed "$1" "$2" >"$2.sedi" && mv "$2.sedi" "$2"; }
+# The permission bits of a file, octal.
+mode_of() {
+  if [[ $os == Darwin ]]; then /usr/bin/stat -f %Lp "$1"; else stat -c %a "$1"; fi
+}
+# The TCP ports somebody on this machine listens on, one per line.
+listened_ports() {
+  if [[ $os == Darwin ]]; then
+    {
+      /usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n.*:\([0-9][0-9]*\)$/\1/p'
+      /usr/sbin/netstat -an -p tcp 2>/dev/null | awk '$6 == "LISTEN" { n = split($4, a, "."); print a[n] }'
+    } | sort -u
+  else
+    ss -Hltn | awk '{ n = split($4, a, ":"); print a[n] }'
+  fi
+}
+listening() { [[ $'\n'"$(listened_ports)"$'\n' == *$'\n'"$1"$'\n'* ]]; }
+# lock_free <file>: nobody holds a lock on the file. macOS has no flock(1), perl asks the same.
+lock_free() {
+  if command -v flock >/dev/null; then
+    flock -n "$1" true
+  else
+    perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or exit 2; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)' "$1"
+  fi
+}
 
 # git as the sandbox sees it: its own config only
 g() { GIT_CONFIG_GLOBAL="$sb/gitconfig" GIT_CONFIG_NOSYSTEM=1 git "$@"; }
@@ -352,7 +381,12 @@ PROJECT_WORKTREE="$1"
 worktree_select
 repo_select
 [[ ! -e $root/setup.fail ]] || die "the probe refuses; worktrees/$worktree_name is unchanged"
-if flock -n "$repo/project.sh.lock" true; then echo "lock: free"; else echo "lock: held"; fi
+if command -v flock >/dev/null; then
+  flock -n "$repo/project.sh.lock" true
+else
+  perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or exit 2; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)' "$repo/project.sh.lock"
+fi && free=1 || free=""
+if [[ -n $free ]]; then echo "lock: free"; else echo "lock: held"; fi
 echo run >>"$worktree/runs"
 env_set "$worktree/.env" PROBE yes
 echo "env: written"
@@ -445,20 +479,20 @@ upstream() {
 # A worktree as it stands: HEAD, the index and the text of every file — equal means unchanged.
 state_of() {
   (cd "$sb/worktrees/$1" && g rev-parse HEAD && g ls-files -s \
-    && find . -path ./.git -prune -o -type f -print0 | sort -z | xargs -0 sha1sum)
+    && find . -path ./.git -prune -o -type f -print0 | sort -z | while IFS= read -r -d '' f; do echo "$(git hash-object --no-filters -- "$f") $f"; done)
 }
 head_of() { g -C "$sb/worktrees/$1" rev-parse HEAD; }
 line() { sed -n "$2p" "$sb/worktrees/$1"; }
 worktree_count() { g --git-dir="$sb/repos/repo.git" worktree list --porcelain | grep -c '^worktree '; }
 
 update_sandbox
-upstream one sed -i '1s/.*/one/' a.txt
+upstream one sedi '1s/.*/one/' a.txt
 run worktrees update dev
 check "update fast-forwards a worktree without edits to its upstream" \
   '[[ $rc -eq 0 && $out == *"updated: dev "*", fast-forward to origin/dev" && $(head_of dev) == $(g -C "$sb/other" rev-parse HEAD) && $(line dev/a.txt 1) == one ]]'
-sed -i '8s/.*/eight/' "$sb/worktrees/dev/a.txt"
+sedi '8s/.*/eight/' "$sb/worktrees/dev/a.txt"
 echo note >"$sb/worktrees/dev/note.txt"
-upstream two sed -i '2s/.*/two/' a.txt
+upstream two sedi '2s/.*/two/' a.txt
 run -w dev worktrees update
 check "an edited file the new commits change elsewhere gets both, the edit stays uncommitted" \
   '[[ $rc -eq 0 && $(line dev/a.txt 2) == two && $(line dev/a.txt 8) == eight && $(g -C "$sb/worktrees/dev" diff --name-only) == a.txt && -z $(g -C "$sb/worktrees/dev" diff --cached --name-only) && -f $sb/worktrees/dev/note.txt ]]'
@@ -466,9 +500,9 @@ check "update says how many edits it kept and merged" '[[ $out == *"edits: 2 kep
 run worktrees update dev
 check "an updated worktree is left as it is" '[[ $rc -eq 0 && $out == "up to date: dev already holds origin/dev" ]]'
 
-sed -i '3s/.*/three here/' "$sb/worktrees/dev/a.txt"
+sedi '3s/.*/three here/' "$sb/worktrees/dev/a.txt"
 state="$(state_of dev)"
-upstream three sed -i '3s/.*/three there/' a.txt
+upstream three sedi '3s/.*/three there/' a.txt
 run worktrees update dev
 check "edits that overlap the new commits are refused, and nothing changes" \
   '[[ $rc -ne 0 && $err == *"a.txt: the edits and the new commits change the same lines"*"worktrees/dev is unchanged" && $(state_of dev) == "$state" ]]'
@@ -499,10 +533,10 @@ check "an untracked file the new commits add with other text is refused" \
   '[[ $rc -ne 0 && $err == *"d.txt: the edits and the new commits change the same lines"* && $(state_of dev) == "$state" ]]'
 rm "$sb/worktrees/dev/d.txt"
 run worktrees update dev
-sed -i '8s/.*/eight/' "$sb/worktrees/dev/a.txt"
+sedi '8s/.*/eight/' "$sb/worktrees/dev/a.txt"
 g -C "$sb/worktrees/dev" add a.txt
 state="$(state_of dev)"
-upstream one sed -i '1s/.*/one/' a.txt
+upstream one sedi '1s/.*/one/' a.txt
 run worktrees update dev
 check "a staged change in a file the new commits change is refused" \
   '[[ $rc -ne 0 && $err == *"a.txt: a staged change"* && $(state_of dev) == "$state" ]]'
@@ -522,17 +556,17 @@ check "an ignored file the new commits add is refused, not overwritten" \
 # git itself refuses the move — the untracked file e stands where the new commits put a folder —
 # once a.txt already holds the merge: the edits go back as they were
 update_sandbox
-sed -i '8s/.*/eight/' "$sb/worktrees/dev/a.txt"
+sedi '8s/.*/eight/' "$sb/worktrees/dev/a.txt"
 echo e >"$sb/worktrees/dev/e"
 state="$(state_of dev)"
-upstream "e and one" sh -c 'mkdir e && echo f >e/f.txt && sed -i "1s/.*/one/" a.txt'
+upstream "e and one" sh -c 'mkdir e && echo f >e/f.txt && sed "1s/.*/one/" a.txt >a.new && mv a.new a.txt'
 run worktrees update dev
 check "a move git refuses puts the edits and the index back as they were" \
   '[[ $rc -ne 0 && $err == *"the edits are back as they were"* && $(state_of dev) == "$state" ]]'
 
 update_sandbox
 g -C "$sb/worktrees/dev" commit --quiet --allow-empty -m mine
-upstream one sed -i '1s/.*/one/' a.txt
+upstream one sedi '1s/.*/one/' a.txt
 run worktrees update dev
 check "a branch with commits of its own is not fast-forwarded; the refusal names --merge" \
   '[[ $rc -ne 0 && $err == *"have parted: 1 commits here, 1 there"*"--merge origin/dev"* ]]'
@@ -541,8 +575,8 @@ update_sandbox
 run worktrees add feat/x --code-only
 echo "b mine" >"$sb/worktrees/feat-x/b.txt"
 g -C "$sb/worktrees/feat-x" commit --quiet -am "b mine"
-sed -i '8s/.*/eight/' "$sb/worktrees/feat-x/a.txt"
-upstream "one and d" sh -c 'sed -i "1s/.*/one/" a.txt && echo d >d.txt'
+sedi '8s/.*/eight/' "$sb/worktrees/feat-x/a.txt"
+upstream "one and d" sh -c 'sed "1s/.*/one/" a.txt >a.new && mv a.new a.txt && echo d >d.txt'
 before="$(head_of feat-x)" count="$(worktree_count)"
 run worktrees update feat-x --merge origin/dev
 check "--merge makes the merge commit apart and keeps the edits" \
@@ -563,8 +597,9 @@ check "a merge with conflicts is left to a person, and nothing changes" \
 update_sandbox
 upstream "odd names" sh -c 'printf "%s\n" 1 2 3 4 5 >"s [p].txt"; printf "%s\n" 1 2 3 4 5 >":(top)y"; printf "%s\n" y1 y2 y3 y4 y5 >y'
 run worktrees update dev
-sed -i '5s/.*/five/' "$sb/worktrees/dev/s [p].txt" "$sb/worktrees/dev/:(top)y"
-upstream "odd ones" sed -i '1s/.*/one/' "s [p].txt" ":(top)y"
+sedi '5s/.*/five/' "$sb/worktrees/dev/s [p].txt"
+sedi '5s/.*/five/' "$sb/worktrees/dev/:(top)y"
+upstream "odd ones" sh -c 'for f in "s [p].txt" ":(top)y"; do sed "1s/.*/one/" "$f" >"$f.new" && mv "$f.new" "$f"; done'
 run worktrees update dev
 check "a file with spaces and brackets in its name is merged like any other" \
   '[[ $rc -eq 0 && $(line "dev/s [p].txt" 1) == one && $(line "dev/s [p].txt" 5) == five ]]'
@@ -572,9 +607,9 @@ check "a file named like a pathspec is merged as itself, not as the file it name
   '[[ $rc -eq 0 && $(line "dev/:(top)y" 1) == one && $(line "dev/:(top)y" 5) == five && $(line dev/y 1) == y1 && -z $(g -C "$sb/worktrees/dev" diff --cached --name-only) ]]'
 
 update_sandbox
-upstream one sed -i '1s/.*/one/' a.txt
+upstream one sedi '1s/.*/one/' a.txt
 first="$(g -C "$sb/other" rev-parse HEAD)"
-upstream two sed -i '2s/.*/two/' a.txt
+upstream two sedi '2s/.*/two/' a.txt
 run worktrees update dev --to "$first"
 check "--to moves the branch to a later commit" '[[ $rc -eq 0 && $(head_of dev) == "$first" && $(line dev/a.txt 1) == one && $(line dev/a.txt 2) == 2 ]]'
 run worktrees update dev --to main
@@ -677,7 +712,7 @@ echo "ports"
 # The first ten ports in a row from 39000 that nobody on this machine listens on.
 free_window() {
   local start p listened
-  listened=" $(ss -Hltn | awk '{ n = split($4, a, ":"); print a[n] }' | tr '\n' ' ') "
+  listened=" $(listened_ports | tr '\n' ' ') "
   for ((start = 39000; start < 39900; start += 10)); do
     for ((p = start; p < start + 10; p++)); do
       [[ $listened != *" $p "* ]] || continue 2
@@ -717,7 +752,7 @@ listen() {
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(); time.sleep(60)' "$1" &
   listener=$!
   for i in $(seq 50); do
-    [[ -z $(ss -Hltn "sport = :$1") ]] || return 0
+    ! listening "$1" || return 0
     sleep 0.1
   done
 }
@@ -728,7 +763,7 @@ ports_sandbox "$base-$((base + 9))"
 run probe ports one
 check "the first worktree gets the lowest ports of the range" \
   '[[ $rc -eq 0 && $(value one PORT_A) == "$base" && $(value one PORT_B) == "$((base + 1))" ]]'
-check "a new env file is readable by its owner only" '[[ $(stat -c %a "$sb/worktrees/one/.env") == 600 ]]'
+check "a new env file is readable by its owner only" '[[ $(mode_of "$sb/worktrees/one/.env") == 600 ]]'
 run probe ports two
 check "the next worktree gets the next free ports" \
   '[[ $rc -eq 0 && $(value two PORT_A) == "$((base + 2))" && $(value two PORT_B) == "$((base + 3))" ]]'
@@ -828,9 +863,7 @@ case "$action" in
     stand_wait a 'fake-http PORT_A' "${wait_s:-10}" ready "$port_a"
     stand_wait b 'fake-http PORT_B' "${wait_s:-10}" ready "$port_b"
     for part in a b; do
-      state="already running"
-      [[ " ${stand_started[*]} " != *" $part "* ]] || state=started
-      echo "$part: $state (pid $(<"$stand_dir/$part.pid"))"
+      echo "$part: $(stand_state "$part") (pid $(<"$stand_dir/$part.pid"))"
     done ;;
   down)
     stand_lock
@@ -840,7 +873,6 @@ esac
 EOF
   chmod +x "$sb/bin/fake-http" "$sb/commands/probe/stand"
 }
-listening() { [[ -n $(ss -Hltn "sport = :$1") ]]; }
 stand_files() { ls "$sb/worktrees/one/run/stand/"*.pid 2>/dev/null; }
 
 port_a="$((base + 5))" port_b="$((base + 6))"
@@ -850,7 +882,7 @@ check "up starts every part and waits until it is ready" \
   '[[ $rc -eq 0 && $out == "a: started (pid "*"b: started (pid "* ]] && listening "$port_a" && listening "$port_b"'
 check "the parts keep their pid files and logs in the stand's folder of the worktree" \
   '[[ -f $sb/worktrees/one/run/stand/a.pid && -f $sb/worktrees/one/run/stand/b.log ]]'
-check "the parts do not hold the stand's lock" 'flock -n "$sb/worktrees/one/run/stand/.lock" true'
+check "the parts do not hold the stand's lock" 'lock_free "$sb/worktrees/one/run/stand/.lock"'
 pids="$(cat "$sb/worktrees/one/run/stand/"*.pid)"
 run probe stand up one
 check "up again keeps the running parts" \
@@ -877,7 +909,7 @@ touch "$sb/worktrees/one/hangs.PORT_B"
 echo "WAIT=1" >>"$sb/worktrees/one/.env"
 run probe stand up one
 rm "$sb/worktrees/one/hangs.PORT_B"
-sed -i '/^WAIT=/d' "$sb/worktrees/one/.env"
+sedi '/^WAIT=/d' "$sb/worktrees/one/.env"
 check "a part that is not ready in time takes the stand down" \
   '[[ $rc -ne 0 && $err == *"b is not ready after 1s"* && -z $(stand_files) ]] && ! listening "$port_a"'
 

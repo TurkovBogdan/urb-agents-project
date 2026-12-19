@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Prepare a worktree to run beside the others: ports, env file, data, dependencies — per project.
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/../lib.sh"
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  echo "usage: ./project.sh worktrees setup [<worktree>]"
+  echo
+  echo "Prepares worktrees/<worktree>/ to run beside the others: its ports, env file, data and"
+  echo "dependencies. Without <worktree> — the one picked by -w or the current directory."
+  echo "worktrees add runs it on the worktree it makes; by hand it prepares one add did not set up:"
+  echo "made by repos init, moved by worktrees rename, added with --code-only. It reports what each"
+  echo "step did and the ports it set, and running it again keeps what is set. A copy of data ends"
+  echo "with the project's own checks of it, and whatever the restore set aside is named, not swallowed."
+  echo "The steps are the project's own; until the project writes them this command only refuses."
+  echo "Helpers in commands/lib.sh: env_value, env_set, ports_assign (ports from PROJECT_PORTS, .env)."
+  exit 0
+fi
+
+[[ -z ${1:-} ]] || PROJECT_WORKTREE="$1"
+worktree_select
+die "the steps of this project are not written yet — fill in commands/worktrees/setup (handbook /eng-environment); worktrees/$worktree_name is unchanged"

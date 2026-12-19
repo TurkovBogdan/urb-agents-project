@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Remove a worktree, stopping any process inside it first. The branch stays in repos/.
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/../lib.sh"
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  echo "usage: ./project.sh worktrees rm <worktree>"
+  echo
+  echo "Removes worktrees/<worktree>/; refuses while it has uncommitted changes. A process still"
+  echo "working inside it — a stand, a shell, another agent's work — is stopped first, each by its"
+  echo "process group: TERM, then KILL after 10s; nothing is left running in a folder about to"
+  echo "disappear. The branch stays in repos/."
+  exit 0
+fi
+
+name="${1:-}"
+known="$(worktree_names | paste -sd ' ')"
+[[ -n $name ]] || die "no worktree given — usage: ./project.sh worktrees rm <worktree>; worktrees: ${known:-none}"
+path="$worktrees_dir/$name"
+[[ $name != */* && -f $path/.git ]] || die "no worktree '$name' — worktrees: ${known:-none}"
+
+changes="$(git -C "$path" status --porcelain)"
+[[ -z $changes ]] || die "worktrees/$name has uncommitted changes — commit or drop them first:
+$changes"
+branch="$(git -C "$path" branch --show-current)"
+
+while IFS=' ' read -r pid comm; do
+  [[ -n $pid ]] || continue
+  if leads_own_group "$pid"; then
+    stop_group "$pid" 10
+  else
+    stop_pid "$pid" 10
+  fi
+  echo "stopped: $pid ($comm)"
+done < <(worktree_processes "$path")
+
+repo_select
+repo_lock
+git --git-dir="$repo" worktree remove "$path" || die "git could not remove worktrees/$name"
+echo "removed: worktrees/$name; branch ${branch:-—} stays in repos/"

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Bring up the environment's services from docker/compose.yml — per project; nothing starts by itself.
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/../lib.sh"
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  echo "usage: ./project.sh env up"
+  echo
+  echo "Brings up the environment's services described in docker/compose.yml — shared by all the"
+  echo "worktrees — waits until they are healthy and prints a line per service with its addresses."
+  echo "A running service is kept, a changed compose file or .env is applied. No service starts by"
+  echo "itself: no restart policy, the environment comes up only with this command and goes down"
+  echo "with ./project.sh env down. Ports come from .env and are published on 127.0.0.1 only."
+  echo "The services are the project's own; until the project describes them this command only refuses."
+  exit 0
+fi
+
+die "the services of this project are not described yet — describe them in docker/compose.yml and fill in commands/env/up (handbook /eng-environment); the environment is unchanged"

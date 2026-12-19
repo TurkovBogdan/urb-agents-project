@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# List the worktrees: branch, commit and the number of uncommitted changes.
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/../lib.sh"
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  echo "usage: ./project.sh worktrees list"
+  echo
+  echo "Lists the worktrees: branch@commit and the number of uncommitted changes."
+  exit 0
+fi
+
+names="$(worktree_names)"
+if [[ -z $names ]]; then
+  echo "no worktrees"
+  exit 0
+fi
+
+printf '%-28s %-40s %s\n' WORKTREE BRANCH CHANGES
+for name in $names; do
+  path="$worktrees_dir/$name"
+  printf '%-28s %-40s %s\n' "$name" \
+    "$(git -C "$path" branch --show-current)@$(git -C "$path" rev-parse --short --verify --quiet HEAD || echo "(no commits)")" \
+    "$(git -C "$path" status --porcelain | wc -l)"
+done

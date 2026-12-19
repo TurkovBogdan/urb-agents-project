@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Create an SSH key pair in the project root: ed25519, passphrase required.
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/../lib.sh"
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  echo "usage: ./project.sh keys create"
+  echo
+  echo "Asks for a key name, then a passphrase; writes <name> and <name>.pub to the project root."
+  exit 0
+fi
+[[ -t 0 ]] || die "asks for a key name and a passphrase — a person runs it in a terminal"
+
+read -rp "Key name: " name || true
+[[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "bad key name '$name' — use letters, digits, '.', '_', '-'"
+
+key="$root/$name"
+[[ ! -e $key && ! -e $key.pub ]] || die "$key already exists — choose another name"
+
+# ed25519; the private key file is encrypted with AES-256-GCM; 500 KDF rounds (~3 s per unlock).
+ssh-keygen -q -t ed25519 -a 500 -Z aes256-gcm@openssh.com -C "$name" -f "$key"
+
+# An empty passphrase leaves the key open to anyone who can read the file.
+if ssh-keygen -y -P "" -f "$key" >/dev/null 2>&1; then
+  rm -f "$key" "$key.pub"
+  die "empty passphrase refused, the key is deleted — run again and set a passphrase"
+fi
+
+echo "created: $key, $key.pub"

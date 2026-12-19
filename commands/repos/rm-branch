@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Delete a local branch that origin's base or default branch already holds; origin's copy stays.
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/../lib.sh"
+
+usage() {
+  echo "usage: ./project.sh repos rm-branch <branch>"
+  echo
+  echo "Deletes the local branch <branch> in repos/ once its last commit is in origin's base branch"
+  echo "(PROJECT_REPO_BASE_BRANCH) or default branch — as fresh as the last ./project.sh repos fetch;"
+  echo "the local one stands in for a branch origin does not have. git branch -d in the bare repository"
+  echo "checks against its HEAD, the default branch, and calls a branch merged only into the base"
+  echo "unmerged; this command checks both. Refuses a branch that is not merged, the base and the"
+  echo "default branch themselves, and a branch a worktree holds — remove the worktree first. The"
+  echo "branch in origin stays. The last line gives the command that brings the branch back."
+}
+
+[[ ${1:-} == -h || ${1:-} == --help ]] && { usage; exit 0; }
+[[ $# -eq 1 ]] || die "one branch — usage: ./project.sh repos rm-branch <branch>"
+branch="$1"
+repo_select
+repo_lock
+git --git-dir="$repo" show-ref --verify --quiet "refs/heads/$branch" \
+  || die "no branch '$branch' in repos/ — nothing is deleted"
+default="$(git --git-dir="$repo" symbolic-ref --short HEAD 2>/dev/null || true)"
+base="${PROJECT_REPO_BASE_BRANCH:-}"
+[[ $branch != "$default" && $branch != "$base" ]] \
+  || die "$branch is the environment's default or base branch — it is not deleted"
+holder="$(git --git-dir="$repo" worktree list --porcelain | awk -v ref="refs/heads/$branch" '
+  $1 == "worktree" { path = substr($0, 10) }
+  $1 == "branch" && $2 == ref { print path }')"
+[[ -z $holder ]] \
+  || die "${holder#"$root"/} holds $branch — remove the worktree first: ./project.sh worktrees rm $(basename "$holder"); nothing is deleted"
+
+tip="$(git --git-dir="$repo" rev-parse "refs/heads/$branch")"
+into=""
+for target in $base $default; do
+  ref="refs/remotes/origin/$target"
+  git --git-dir="$repo" show-ref --verify --quiet "$ref" || ref="refs/heads/$target"
+  git --git-dir="$repo" show-ref --verify --quiet "$ref" || continue
+  if git --git-dir="$repo" merge-base --is-ancestor "$tip" "$ref"; then
+    into="${ref#refs/remotes/}"
+    into="${into#refs/heads/}"
+    break
+  fi
+done
+[[ -n $into ]] \
+  || die "$branch has commits that neither ${base:+origin/$base nor }origin/${default:-main} holds — it is not merged; nothing is deleted"
+
+git --git-dir="$repo" branch --quiet -D "$branch"
+echo "deleted: $branch at ${tip:0:12}, merged into $into"
+if git --git-dir="$repo" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+  echo "origin: origin/$branch stays"
+fi
+echo "restore: git --git-dir=$repo branch $branch $tip"

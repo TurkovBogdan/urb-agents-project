@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Set up the repository from .env: bare clone in repos/, worktrees of the default and base branches.
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/../lib.sh"
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  cat <<'EOF'
+usage: ./project.sh repos init
+
+Sets up the repository from .env (PROJECT_REPO_SSH_HOST, PROJECT_REPO_URL, PROJECT_REPO_BASE_BRANCH):
+  1. clones it bare into repos/<name>.git;
+  2. creates worktrees of the default branch and the base branch;
+  3. an empty repository first gets main with an empty README.md;
+     a base branch missing in origin is created from the default one and pushed.
+Running it again keeps what exists and finishes what a stopped run left undone.
+EOF
+  exit 0
+fi
+
+host="${PROJECT_REPO_SSH_HOST:-}" url="${PROJECT_REPO_URL:-}" base="${PROJECT_REPO_BASE_BRANCH:-}"
+[[ -n $host && -n $url && -n $base ]] \
+  || die "set PROJECT_REPO_SSH_HOST, PROJECT_REPO_URL and PROJECT_REPO_BASE_BRANCH in .env"
+[[ $(ssh -T -G "$host" | awk '$1 == "hostname" {print $2}') != "$host" ]] \
+  || die "no SSH alias \"$host\" — add a Host block for it to ~/.ssh/config"
+
+remote="$(git ls-remote --symref "$url" 2>&1)" \
+  || die "can't reach $url — $(origin_hint "$remote")
+$remote"
+
+name="${url##*/}"
+mkdir -p "$repos_dir" "$worktrees_dir"
+# the clone changes repos/ itself: a parallel init waits for it instead of cloning into the same folder
+exec 8>"$repos_dir/.project.sh.lock"
+flock 8
+if [[ ! -d $repos_dir/${name%.git}.git ]]; then
+  out="$(git clone --bare --quiet "$url" "$repos_dir/${name%.git}.git" 2>&1)" \
+    || die "clone of $url failed — $(origin_hint "$out")
+$out"
+  echo "cloned: $url → repos/${name%.git}.git"
+fi
+exec 8>&-
+repo_select
+repo_lock
+git --git-dir="$repo" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+repo_unlock
+"$root/commands/repos/fetch" >/dev/null || exit 1
+
+default="$(sed -n 's/^ref: refs\/heads\/\(.*\)\tHEAD$/\1/p' <<<"$remote")"
+if [[ -z $(git --git-dir="$repo" for-each-ref refs/remotes/origin) ]]; then
+  default=main
+  path="$worktrees_dir/$(worktree_dir_name "$default")"
+  repo_lock
+  # a run that stopped halfway left the worktree, perhaps with its first commit: go on from there
+  [[ -e $path ]] || git --git-dir="$repo" worktree add --quiet --orphan -b "$default" "$path"
+  [[ -f $path/.git ]] || die "worktrees/$(worktree_dir_name "$default") is not a worktree — move it away and run again"
+  if ! git -C "$path" rev-parse --verify --quiet HEAD >/dev/null; then
+    touch "$path/README.md"
+    git -C "$path" add README.md
+    git -C "$path" commit --quiet -m "Initial commit" \
+      || die "the first commit failed — set git user.name and user.email"
+  fi
+  git -C "$path" push --quiet -u origin "$default" \
+    || die "push of $default failed — does the deploy key have write access?"
+  repo_unlock
+  echo "empty repository: created $default with an empty README.md"
+fi
+default="${default:-main}"
+repo_lock
+git --git-dir="$repo" symbolic-ref HEAD "refs/heads/$default"
+repo_unlock
+
+exists() { [[ -e $worktrees_dir/$(worktree_dir_name "$1") ]]; }
+has_branch() {
+  git --git-dir="$repo" show-ref --quiet --verify "refs/heads/$1" \
+    || git --git-dir="$repo" show-ref --quiet --verify "refs/remotes/origin/$1"
+}
+# The worktree of a branch; one that a parallel run made first is as good as our own.
+add_worktree() {
+  local out
+  exists "$1" && return 0
+  out="$("$root/commands/worktrees/add" "$@" 2>&1 >/dev/null)" && return 0
+  exists "$1" && return 0
+  echo "$out" >&2
+  return 1
+}
+
+add_worktree "$default" || exit 1
+if [[ $base != "$default" ]]; then
+  if ! exists "$base"; then
+    if has_branch "$base"; then
+      add_worktree "$base" || exit 1
+    else
+      add_worktree "$base" --from "$default" || exit 1
+      echo "created $base from $default"
+    fi
+  fi
+  # a base made here reaches origin only by this push, and a run stopped before it left the branch local
+  repo_lock
+  if ! git --git-dir="$repo" show-ref --quiet --verify "refs/remotes/origin/$base"; then
+    git -C "$worktrees_dir/$(worktree_dir_name "$base")" push --quiet -u origin "$base" \
+      || die "push of $base failed — does the deploy key have write access?"
+    echo "pushed $base to origin"
+  fi
+  repo_unlock
+fi
+
+# a bare clone copies the branches without upstreams: point them at origin
+repo_lock
+for branch in "$default" "$base"; do
+  if git --git-dir="$repo" show-ref --quiet --verify "refs/remotes/origin/$branch"; then
+    git --git-dir="$repo" branch --quiet --set-upstream-to="origin/$branch" "$branch"
+  fi
+done
+repo_unlock
+
+"$root/commands/worktrees/list"

@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Start a worktree's development stand in the background and wait until it is ready — per project.
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/../lib.sh"
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  echo "usage: ./project.sh dev up [<worktree>]"
+  echo
+  echo "Starts the stand of worktrees/<worktree>/ — the processes a person or an agent works against,"
+  echo "such as a backend and a frontend's dev server — in the background, waits until every part is"
+  echo "ready and prints a line per part with its address. Ports come from the worktree's own .env."
+  echo "A part that already runs is kept. A port taken by another process is refused before anything"
+  echo "starts; a part that exits or is not ready in time takes down what the run started — no"
+  echo "half-started stand. Pid files and logs live in a folder of the worktree that git ignores."
+  echo "Without <worktree> — the one picked by -w or the current directory. Stop it with"
+  echo "./project.sh dev down."
+  echo "The parts are the project's own; until the project writes them this command only refuses."
+  echo "Helpers in commands/lib.sh: stand_select, stand_lock, stand_pid, stand_start, stand_wait,"
+  echo "stand_abort, port_taken."
+  exit 0
+fi
+
+[[ $# -le 1 ]] || die "one worktree at a time — usage: ./project.sh dev up [<worktree>]"
+[[ -z ${1:-} ]] || PROJECT_WORKTREE="$1"
+worktree_select
+die "the stand of this project is not written yet — fill in commands/dev/up (handbook /eng-environment); worktrees/$worktree_name is unchanged"

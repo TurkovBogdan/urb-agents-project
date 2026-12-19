@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Fetch origin into the bare repository and show how far the local branches are behind.
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/../lib.sh"
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  echo "usage: ./project.sh repos fetch"
+  echo
+  echo "Fetches origin into the bare repository and shows, per local branch, how far it is behind"
+  echo "and ahead of origin."
+  exit 0
+fi
+
+repo_select
+repo_lock
+# git reports fetched refs on stderr and stays silent when nothing changed
+out="$(git --git-dir="$repo" fetch --prune origin 2>&1)" \
+  || die "fetch from origin failed — $(origin_hint "$out")
+$out"
+if [[ -n $out ]]; then
+  echo "fetched:"
+  sed 's/^/  /' <<<"$out"
+else
+  echo "fetched: nothing new"
+fi
+
+git --git-dir="$repo" for-each-ref --format='%(refname:short)' refs/heads | while read -r branch; do
+  git --git-dir="$repo" show-ref --verify --quiet "refs/remotes/origin/$branch" || continue
+  read -r ahead behind < <(git --git-dir="$repo" rev-list --left-right --count "$branch...origin/$branch")
+  echo "$branch: behind origin by $behind, ahead by $ahead"
+done

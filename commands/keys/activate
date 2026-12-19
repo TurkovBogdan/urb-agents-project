@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Load the project's SSH key into the ssh-agent until reboot: asks only for the passphrase.
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/../lib.sh"
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  echo "usage: ./project.sh keys activate"
+  echo
+  echo "Loads the key of SSH alias PROJECT_REPO_SSH_HOST (.env) into the ssh-agent until reboot and"
+  echo "asks for its passphrase. A key already in the agent is left as is."
+  exit 0
+fi
+
+host="${PROJECT_REPO_SSH_HOST:-}"
+[[ -n $host ]] || die "PROJECT_REPO_SSH_HOST is not set — it lives in .env, run the command through ./project.sh"
+
+config="$(ssh -T -G "$host")"
+[[ $(awk '$1 == "hostname" {print $2}' <<<"$config") != "$host" ]] \
+  || die "no SSH alias \"$host\" — add a Host block for it to ~/.ssh/config"
+# without an IdentityFile of its own the alias falls back to the default keys (~/.ssh/id_*), and the
+# person's own key would be loaded as the project's
+[[ $(grep '^identityfile ' <<<"$config") != "$(ssh -T -G -F /dev/null "$host" | grep '^identityfile ')" ]] \
+  || die "SSH alias \"$host\" has no IdentityFile — add the project's key to its Host block in ~/.ssh/config"
+
+key="$(awk '$1 == "identityfile" {print $2; exit}' <<<"$config")"
+key="${key/#\~/$HOME}"
+key="${key%.pub}"
+[[ -f $key ]] || die "the key file of alias \"$host\" is missing: $key"
+
+# ssh-add -l: 0 — keys loaded, 1 — the agent is empty, 2 — no agent
+loaded="$(ssh-add -l 2>&1)" || [[ $? -eq 1 ]] \
+  || die "no ssh-agent (SSH_AUTH_SOCK=${SSH_AUTH_SOCK:-unset}) — run it inside the desktop session"
+pub="$key.pub"
+[[ -f $pub ]] || pub="$key"
+if grep -qF "$(ssh-keygen -lf "$pub" | awk '{print $2}')" <<<"$loaded"; then
+  echo "already loaded: $key"
+  exit 0
+fi
+
+[[ -t 0 ]] || die "asks for the passphrase of $key — a person runs it in a terminal"
+ssh-add -q "$key" || die "$key is not loaded — wrong passphrase?"
+echo "loaded until reboot: $key"

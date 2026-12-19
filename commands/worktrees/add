@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Create a worktree for a branch and run worktrees setup on it: local branch, else origin/<branch>, else new from the base.
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/../lib.sh"
+
+usage() {
+  echo "usage: ./project.sh worktrees add <branch> [--from <base>] [--code-only]"
+  echo
+  echo "Creates worktrees/<branch>/ ('/' in the name becomes '-') from:"
+  echo "  1. the local branch, if it exists;"
+  echo "  2. else origin/<branch>, tracking it;"
+  echo "  3. else a new branch from origin/<base>, or from the local base when origin has none."
+  echo "Prints the worktree's path, then prepares it to run with ./project.sh worktrees setup <worktree>"
+  echo "— the project's steps: ports, env file, data, dependencies; setup's output and exit code end the"
+  echo "command. A setup that refuses or fails leaves the worktree with its code. A worktree that"
+  echo "already holds the branch is kept and set up again: a repeated add finishes a failed setup."
+  echo
+  echo "  --from <base>  base of a new branch; default PROJECT_REPO_BASE_BRANCH from .env"
+  echo "  --code-only    the worktree with its code alone, no setup"
+}
+
+branch="" base="${PROJECT_REPO_BASE_BRANCH:-}" code_only=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h | --help) usage; exit 0 ;;
+    --from) [[ $# -ge 2 ]] || die "--from needs a branch name"; base="$2"; shift 2 ;;
+    --code-only) code_only=1; shift ;;
+    -*) die "unknown option $1 — see ./project.sh worktrees add --help" ;;
+    *) [[ -z $branch ]] || die "one branch at a time — got '$branch' and '$1'"; branch="$1"; shift ;;
+  esac
+done
+[[ -n $branch ]] || die "no branch given — usage: ./project.sh worktrees add <branch> [--from <base>] [--code-only]"
+git check-ref-format --branch "$branch" >/dev/null 2>&1 || die "'$branch' is not a valid branch name"
+
+repo_select
+name="$(worktree_dir_name "$branch")"
+path="$worktrees_dir/$name"
+
+# under the lock: a parallel add of the same branch finds the worktree made, not one being made
+repo_lock
+if [[ -e $path ]]; then
+  [[ -f $path/.git ]] || die "worktrees/$name exists but is not a worktree — move it away first"
+  held="$(git -C "$path" branch --show-current)"
+  [[ -n $held ]] || die "worktrees/$name holds no branch — work in it, or remove it: ./project.sh worktrees rm $name"
+  # branch names that differ only in '/' and '-' share one folder
+  [[ $held == "$branch" ]] \
+    || die "worktrees/$name holds branch $held, not $branch — remove it first: ./project.sh worktrees rm $name"
+  what="$branch, kept"
+elif git --git-dir="$repo" show-ref --verify --quiet "refs/heads/$branch"; then
+  git --git-dir="$repo" worktree add --quiet "$path" "$branch" \
+    || die "git could not create the worktree of $branch"
+  what="$branch, the local branch"
+elif git --git-dir="$repo" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+  git --git-dir="$repo" worktree add --quiet --track -b "$branch" "$path" "origin/$branch" \
+    || die "git could not create the worktree of $branch"
+  what="$branch, tracking origin/$branch"
+else
+  [[ -n $base ]] \
+    || die "no branch '$branch' and no base for a new one — pass --from <base> or set PROJECT_REPO_BASE_BRANCH in .env"
+  # the local base lags behind until someone updates it; origin/<base> is as fresh as the last fetch
+  start="$base"
+  git --git-dir="$repo" show-ref --verify --quiet "refs/remotes/origin/$base" && start="origin/$base"
+  git --git-dir="$repo" rev-parse --verify --quiet "$start^{commit}" >/dev/null \
+    || die "no base '$base' — check the name or fetch first: ./project.sh repos fetch"
+  git --git-dir="$repo" worktree add --quiet --no-track -b "$branch" "$path" "$start" \
+    || die "git could not create the worktree of $branch"
+  what="$branch, new from $start"
+fi
+# setup may run for minutes and take the lock itself
+repo_unlock
+echo "worktree: $path"
+echo "branch: $what"
+[[ -z $code_only ]] || exit 0
+
+rc=0
+"$root/commands/worktrees/setup" "$name" || rc=$?
+((rc == 0)) || {
+  echo "$cmd_name: worktrees/$name holds its code, its setup did not finish — once the cause is fixed: ./project.sh worktrees setup $name" >&2
+  exit "$rc"
+}

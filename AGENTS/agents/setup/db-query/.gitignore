@@ -1,0 +1,14 @@
+# The tools carry no credentials of their own — they read the app's .env.
+# The net stays: an env file dropped here would hold live passwords.
+.env
+*.env
+
+# The query log: SQL can carry emails, tokens and customer data.
+log/
+
+# Scratch SQL and its output: a result set carries live rows.
+*.sql
+*.csv
+*.tsv
+*.out
+*.dump

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Stop a worktree's development stand: every part with its children — per project.
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/../lib.sh"
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  echo "usage: ./project.sh dev down [<worktree>]"
+  echo
+  echo "Stops the stand that ./project.sh dev up started in worktrees/<worktree>/, each part by its"
+  echo "process group: TERM, then KILL once the part's stop budget is spent — the app's own time for"
+  echo "a graceful stop and a few seconds more, so that work in flight is not cut midway. Prints a"
+  echo "line per part; stopping a stopped stand is not an error. Without <worktree> — the one picked"
+  echo "by -w or the current directory."
+  echo "The parts are the project's own; until the project writes them this command only refuses."
+  echo "Helpers in commands/lib.sh: stand_select, stand_lock, stand_stop."
+  exit 0
+fi
+
+[[ $# -le 1 ]] || die "one worktree at a time — usage: ./project.sh dev down [<worktree>]"
+[[ -z ${1:-} ]] || PROJECT_WORKTREE="$1"
+worktree_select
+die "the stand of this project is not written yet — fill in commands/dev/down (handbook /eng-environment); worktrees/$worktree_name is unchanged"

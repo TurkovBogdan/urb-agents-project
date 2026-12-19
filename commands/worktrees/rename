@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Rename a worktree's branch and move its folder after it; uncommitted changes move along.
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/../lib.sh"
+
+usage() {
+  echo "usage: ./project.sh worktrees rename <worktree> <new-branch>"
+  echo
+  echo "Renames the branch of worktrees/<worktree>/ to <new-branch> and moves the folder to"
+  echo "worktrees/<new-branch>/ ('/' becomes '-'); uncommitted changes move with it. Refuses while a"
+  echo "process works inside the worktree — stop its stand first. An upstream of the old name is"
+  echo "unset: origin keeps the old branch, git push -u origin <new-branch> publishes the new one."
+  echo "Dependencies installed into the worktree carry its absolute path: the last line names the"
+  echo "command that sets them up again."
+}
+
+[[ ${1:-} == -h || ${1:-} == --help ]] && { usage; exit 0; }
+[[ $# -eq 2 ]] || die "a worktree and a new branch name — usage: ./project.sh worktrees rename <worktree> <new-branch>"
+name="$1" new="$2"
+known="$(worktree_names | paste -sd ' ')"
+path="$worktrees_dir/$name"
+[[ $name != */* && -f $path/.git ]] || die "no worktree '$name' — worktrees: ${known:-none}"
+old="$(git -C "$path" branch --show-current)"
+[[ -n $old ]] || die "worktrees/$name has a detached HEAD, no branch to rename; worktrees/$name is unchanged"
+git check-ref-format --branch "$new" >/dev/null 2>&1 || die "'$new' is not a valid branch name; worktrees/$name is unchanged"
+[[ $new != "$old" ]] || die "worktrees/$name already holds $new; it is unchanged"
+repo_select
+git --git-dir="$repo" show-ref --verify --quiet "refs/heads/$new" \
+  && die "branch $new already exists — pick another name; worktrees/$name is unchanged"
+new_name="$(worktree_dir_name "$new")"
+new_path="$worktrees_dir/$new_name"
+[[ $new_path == "$path" || ! -e $new_path ]] \
+  || die "worktrees/$new_name already exists — move it away first; worktrees/$name is unchanged"
+
+# A process working inside the folder would lose it: a dev server, a watcher, another agent's shell.
+inside=()
+while IFS=' ' read -r pid comm; do
+  [[ -n $pid ]] || continue
+  inside+=("$pid ($comm)")
+done < <(worktree_processes "$path")
+((${#inside[@]} == 0)) \
+  || die "processes work inside worktrees/$name: ${inside[*]} — stop its stand (./project.sh dev down $name) or leave the folder; worktrees/$name is unchanged"
+
+repo_lock
+upstream="$(git -C "$path" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true)"
+git -C "$path" branch -m "$old" "$new" || die "git could not rename $old to $new; worktrees/$name is unchanged"
+if [[ $new_path != "$path" ]]; then
+  # absolute paths: git resolves a relative one against the bare repository, and the folder would
+  # land in its worktrees/ admin folder, where git worktree prune deletes it
+  if ! out="$(git --git-dir="$repo" worktree move "$path" "$new_path" 2>&1)"; then
+    git -C "$path" branch -m "$new" "$old"
+    die "git could not move worktrees/$name: $out — the branch is $old again; worktrees/$name is unchanged"
+  fi
+fi
+if [[ $upstream == "origin/$old" ]]; then
+  git -C "$new_path" branch --unset-upstream
+fi
+
+echo "worktree: $new_path"
+echo "branch: $new, was $old"
+[[ $upstream != "origin/$old" ]] || echo "upstream: origin/$old unset — origin keeps $old; git push -u origin $new publishes the new name"
+echo "next: ./project.sh worktrees setup $new_name"

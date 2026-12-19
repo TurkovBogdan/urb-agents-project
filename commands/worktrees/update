@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# Bring a worktree's branch up to origin, a later commit or a merge, keeping its uncommitted edits.
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/../lib.sh"
+
+usage() {
+  echo "usage: ./project.sh worktrees update [<worktree>] [--to <commit> | --merge <ref>]"
+  echo
+  echo "Moves the branch of worktrees/<worktree>/ forward and keeps its uncommitted edits, without"
+  echo "stash, restore or reset:"
+  echo "  (default)       a fast-forward to its upstream, else to origin/<branch>;"
+  echo "  --to <commit>   a fast-forward to a commit that holds the branch — say, a merge a person made"
+  echo "                  in a worktree of its own;"
+  echo "  --merge <ref>   merges <ref> into the branch: the merge commit is made in a temporary"
+  echo "                  worktree, then the branch fast-forwards to it; a merge with conflicts is left"
+  echo "                  to a person."
+  echo "An edited file that the new commits change too gets both changes (git merge-file). Changes"
+  echo "that overlap, an edit against a deletion, a staged change, a symlink, a submodule or a file"
+  echo "under a git filter in the way are refused before anything changes. Origin is as fresh as the"
+  echo "last ./project.sh repos fetch. Without <worktree> — the one picked by -w or the current"
+  echo "directory."
+}
+
+to="" merge="" name=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h | --help) usage; exit 0 ;;
+    --to) [[ $# -ge 2 ]] || die "--to needs a commit"; to="$2"; shift 2 ;;
+    --merge) [[ $# -ge 2 ]] || die "--merge needs a branch or a commit"; merge="$2"; shift 2 ;;
+    -*) die "unknown option $1 — see ./project.sh worktrees update --help" ;;
+    *) [[ -z $name ]] || die "one worktree at a time — got '$name' and '$1'"; name="$1"; shift ;;
+  esac
+done
+[[ -z $to || -z $merge ]] || die "--to and --merge go one at a time"
+[[ -z $name ]] || PROJECT_WORKTREE="$name"
+worktree_select
+repo_select
+wt="$worktree"
+unchanged="worktrees/$worktree_name is unchanged"
+gitw() { git -C "$wt" "$@"; }
+
+branch="$(gitw branch --show-current)"
+[[ -n $branch ]] || die "worktrees/$worktree_name has a detached HEAD, no branch to update; it is unchanged"
+gitdir="$(gitw rev-parse --absolute-git-dir)"
+for f in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+  [[ ! -e $gitdir/$f ]] || die "worktrees/$worktree_name is in the middle of a merge, a rebase or a cherry-pick — finish it first; $unchanged"
+done
+
+repo_lock
+head="$(gitw rev-parse HEAD)"
+target="" how=""
+if [[ -n $merge ]]; then
+  theirs="$(gitw rev-parse --verify --quiet "$merge^{commit}")" \
+    || die "no branch or commit '$merge' — a branch of origin comes with ./project.sh repos fetch; $unchanged"
+  if gitw merge-base --is-ancestor "$theirs" "$head"; then
+    echo "up to date: $branch already holds $merge"
+    exit 0
+  fi
+  if gitw merge-base --is-ancestor "$head" "$theirs"; then
+    target="$theirs" how="fast-forward to $merge"
+  else
+    how="merged $merge"
+  fi
+elif [[ -n $to ]]; then
+  target="$(gitw rev-parse --verify --quiet "$to^{commit}")" || die "no commit '$to'; $unchanged"
+  if [[ $target == "$head" ]]; then
+    echo "up to date: $branch is at $to"
+    exit 0
+  fi
+  gitw merge-base --is-ancestor "$head" "$target" \
+    || die "$to does not hold the last commit of $branch — moving to it would drop commits; $unchanged"
+  how="fast-forward to $to"
+else
+  up="$(gitw rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true)"
+  if [[ -z $up ]]; then
+    gitw show-ref --verify --quiet "refs/remotes/origin/$branch" \
+      || die "$branch has no upstream and origin has no $branch — pass --to <commit> or --merge <ref>; $unchanged"
+    up="origin/$branch"
+  fi
+  target="$(gitw rev-parse "$up^{commit}")"
+  if gitw merge-base --is-ancestor "$target" "$head"; then
+    echo "up to date: $branch already holds $up"
+    exit 0
+  fi
+  if ! gitw merge-base --is-ancestor "$head" "$target"; then
+    read -r ahead behind < <(gitw rev-list --left-right --count "$head...$target")
+    die "$branch and $up have parted: $ahead commits here, $behind there — merge it: ./project.sh worktrees update $worktree_name --merge $up; $unchanged"
+  fi
+  how="fast-forward to $up"
+fi
+
+tmp="$(mktemp -d)"
+cleanup() {
+  if [[ -d $tmp/merge ]]; then
+    git --git-dir="$repo" worktree remove --force "$tmp/merge" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+# The merge is made apart, in a temporary worktree at the branch's commit: the worktree with the
+# edits is not touched until there is a commit to move to. git merge runs the repository's hooks.
+if [[ -z $target ]]; then
+  git --git-dir="$repo" worktree add --quiet --detach "$tmp/merge" "$head" \
+    || die "git could not make a temporary worktree for the merge; $unchanged"
+  kind=commit
+  ! gitw show-ref --verify --quiet "refs/heads/$merge" || kind=branch
+  ! gitw show-ref --verify --quiet "refs/remotes/$merge" || kind="remote-tracking branch"
+  if ! out="$(git -C "$tmp/merge" merge --no-edit -m "Merge $kind '$merge' into $branch" "$theirs" 2>&1)"; then
+    conflicts="$(git -C "$tmp/merge" diff --name-only --diff-filter=U | paste -sd ' ')"
+    git -C "$tmp/merge" merge --abort >/dev/null 2>&1 || true
+    [[ -n $conflicts ]] || die "the merge of $merge failed — git said: $out; $unchanged"
+    die "merging $merge into $branch conflicts in: $conflicts — a person merges it in a worktree of its own and commits, then: ./project.sh worktrees update $worktree_name --to <that commit>; $unchanged"
+  fi
+  target="$(git -C "$tmp/merge" rev-parse HEAD)"
+fi
+
+# The edits against the new commits, file by file; renames read as a deletion and an addition, or a
+# deleted side would hide. A file the new commits change that has no edit here is git's to update.
+declare -A edited=() staged=() untracked=()
+while IFS= read -r -d '' st && IFS= read -r -d '' p; do edited[$p]="$st"; done < <(gitw diff --no-renames --name-status -z)
+while IFS= read -r -d '' p; do staged[$p]=1; done < <(gitw diff --cached --no-renames --name-only -z)
+while IFS= read -r -d '' p; do untracked[$p]=1; done < <(gitw ls-files --others --exclude-standard -z)
+
+carry=() problems=()
+while IFS= read -r -d '' st && IFS= read -r -d '' p; do
+  if [[ -n ${staged[$p]:-} ]]; then
+    problems+=("$p: a staged change")
+  elif [[ -n ${untracked[$p]:-} ]]; then
+    carry+=("$p")
+  elif [[ -n ${edited[$p]:-} ]]; then
+    case "${edited[$p]}$st" in
+      DD) ;;
+      D?) problems+=("$p: deleted here, changed by the new commits") ;;
+      ?D) problems+=("$p: changed here, deleted by the new commits") ;;
+      MM) carry+=("$p") ;;
+      *) problems+=("$p: its type changes") ;;
+    esac
+  elif [[ $st == A && ( -e $wt/$p || -L $wt/$p ) ]]; then
+    problems+=("$p: an ignored file here, added by the new commits")
+  fi
+done < <(gitw diff --no-renames --name-status -z "$head" "$target")
+
+# The mode and the object of the file $2 in the commit $1, found by its exact name: ls-tree reads a
+# path as a pathspec, and a name such as ":(top)x" would give another file.
+tree_entry() {
+  local record
+  while IFS= read -r -d '' record; do
+    [[ ${record#*$'\t'} == "$2" ]] || continue
+    record="${record%%$'\t'*}"
+    echo "${record%% *} ${record##* }"
+    return 0
+  done < <(gitw --literal-pathspecs ls-tree --full-name -z "$1" -- "$2")
+}
+# The value of the git attribute $2 of the file $1.
+attribute() {
+  local fields=() field
+  while IFS= read -r -d '' field; do fields+=("$field"); done < <(gitw check-attr -z "$2" -- "$1")
+  echo "${fields[2]:-unspecified}"
+}
+
+# Each carried file is merged into a copy first: nothing in the worktree changes before every file
+# merges clean.
+mkdir -p "$tmp/base" "$tmp/theirs" "$tmp/merged" "$tmp/backup"
+hmode=() hblob=() tmode=() tblob=() merged=()
+for i in "${!carry[@]}"; do
+  p="${carry[$i]}"
+  hm="" hb="" tm="" tb=""
+  read -r hm hb < <(tree_entry "$head" "$p") || true
+  read -r tm tb < <(tree_entry "$target" "$p") || true
+  hmode[i]="$hm" hblob[i]="$hb" tmode[i]="$tm" tblob[i]="$tb"
+  filter="$(attribute "$p" filter)"
+  if [[ $hm == 1[26]0000 || $tm == 1[26]0000 || -L $wt/$p ]]; then
+    problems+=("$p: a symlink or a submodule")
+    continue
+  fi
+  if [[ $filter != unspecified && $filter != unset ]]; then
+    problems+=("$p: under the git filter $filter")
+    continue
+  fi
+  if [[ -n $hb ]]; then gitw cat-file blob "$hb" >"$tmp/base/$i"; else : >"$tmp/base/$i"; fi
+  gitw cat-file blob "$tb" >"$tmp/theirs/$i"
+  cp "$wt/$p" "$tmp/merged/$i"
+  rc=0
+  git merge-file -q "$tmp/merged/$i" "$tmp/base/$i" "$tmp/theirs/$i" || rc=$?
+  if ((rc > 127)); then
+    problems+=("$p: git cannot merge it, a binary file?")
+  elif ((rc > 0)); then
+    problems+=("$p: the edits and the new commits change the same lines")
+  else
+    merged+=("$p")
+  fi
+done
+if ((${#problems[@]} > 0)); then
+  list="$(printf '%s; ' "${problems[@]}")"
+  die "the edits of worktrees/$worktree_name meet the new commits — ${list%; } — settle them by hand; $unchanged"
+fi
+
+# Each carried file: the merged text in the worktree, the new commit's version in the index. A
+# fast-forward leaves alone a file whose index already matches where it goes, so the edits stay as
+# edits on top of the new commits.
+applied=0
+put_in_place() {
+  local i p here
+  for i in "${!carry[@]}"; do
+    p="${carry[$i]}"
+    cp -p "$wt/$p" "$tmp/backup/$i" || return 1
+    applied=$((i + 1))
+    cat "$tmp/merged/$i" >"$wt/$p" || return 1
+    # a mode the new commits change follows them, unless the edits changed it here too
+    if [[ -n ${hmode[i]} && ${hmode[i]} != "${tmode[i]}" ]]; then
+      if [[ -x $wt/$p ]]; then here=100755; else here=100644; fi
+      if [[ $here == "${hmode[i]}" ]]; then
+        if [[ ${tmode[i]} == 100755 ]]; then chmod +x "$wt/$p" || return 1; else chmod -x "$wt/$p" || return 1; fi
+      fi
+    fi
+    gitw update-index --add --cacheinfo "${tmode[i]}" "${tblob[i]}" "$p" || return 1
+  done
+}
+# What put_in_place did, undone: the edits and the index as they were.
+restore() {
+  local i p
+  for ((i = 0; i < applied; i++)); do
+    p="${carry[$i]}"
+    cp -p "$tmp/backup/$i" "$wt/$p" || true
+    if [[ -n ${hblob[i]} ]]; then
+      gitw update-index --cacheinfo "${hmode[i]}" "${hblob[i]}" "$p" || true
+    else
+      gitw update-index --force-remove -- "$p" || true
+    fi
+  done
+}
+if ! put_in_place; then
+  restore
+  die "the edits could not be put in place — they are back as they were; $unchanged"
+fi
+if ! out="$(gitw merge --ff-only --quiet "$target" 2>&1)"; then
+  restore
+  die "git refused to move $branch — $out — the edits are back as they were; $unchanged"
+fi
+
+echo "worktree: $wt"
+echo "updated: $branch ${head:0:7}..${target:0:7}, $how"
+edits="$(gitw status --porcelain | wc -l)"
+if ((edits > 0 || ${#merged[@]} > 0)); then
+  echo "edits: $edits kept uncommitted, ${#merged[@]} merged with the new commits"
+fi

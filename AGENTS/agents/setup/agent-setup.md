@@ -15,6 +15,23 @@ to the project root.
 - Continue past a failed section — warn the user which functionality will not work.
 - End with the final report, the project study offer and the restart advice, in that order.
 
+## Environment standard
+
+`docs/` holds the environment standard — directories, repository and worktrees, `./project.sh`
+commands, worktree stands, Docker services, bench. Read only; never edit it during setup.
+
+| File | Covers |
+| --- | --- |
+| `docs/README.md` | Root: directories, repository and worktrees, stand, services |
+| `docs/git.md` | Repository access: deploy key, SSH, `.env` |
+| `docs/commands.md` | Writing and testing commands |
+| `docs/stand.md` | Worktree stand: `dev up`, `dev down` |
+| `docs/docker.md` | Docker services: `env up`, `env down` |
+| `docs/bench.md` | Bench: technical experiments |
+
+Read `docs/README.md` before any step that touches `.env`, `repos/`, `worktrees/` or `commands/`.
+In the Project study, link these files instead of restating them.
+
 ## Talking to the user
 
 - Write in the user's language.
